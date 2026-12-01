@@ -41,6 +41,15 @@ set.seed(20261104)
 
 FIELDWORK_DAYS <- as.Date("2026-11-09") + 0:4      # static: synthetic fieldwork week (Mon-Fri)
 stopifnot(min(FIELDWORK_DAYS) == FIELDWORK_START)
+stopifnot(identical(
+  classify_hfc_phase(as.Date(c("2026-11-13", "2026-11-20", "2026-11-21", "2026-11-29", "2026-11-30", NA))),
+  c(NA_character_, NA_character_, "pilot", "pilot", "main", NA_character_)
+))
+stopifnot(identical(
+  program_stove_code(c("LPG", "", NA_character_),
+                     c("EPC", "Ishyiga rikoresha Gaz", "LPG_PAYG")),
+  c("1", "1", "2")
+))
 TZ <- "Africa/Kigali"
 OUTLIER_SD <- 3; MIN_GROUP_N <- 10                 # as in 4.hfc_outliers.R
 CHILD_COOK_AGE <- 10                               # as in 1.hfc_main.R
@@ -75,42 +84,42 @@ scenarios <- tribble(
   "many_short",                       4, NA,
   "duration_short",                   1, NA,
   "duration_long",                    1, NA,
-  "start_end_date",                   1, NA,
   "end_submission_date",              1, NA,
   "outlier_members",                  1, NA,
   "outlier_events",                   1, NA,
   "outlier_gas_qty",                  1, "1",
   "outlier_gas_spend",                1, "2",
-  "share_sum_off",                    1, NA,
-  "share_all_with_other_stove",       1, NA,
-  "events_below_days",                1, NA,
+  "share_sum_high",                   1, NA,
   "stove_fuel_mismatch",              1, "3",    # EPC used with gas only
+  "multiple_stoves_received",         1, NA,
   "used_but_not_working",             1, NA,
   "fuel_unit_kwh_not_electricity",    1, "1",
   "fuel_unit_cylinder_not_gas",       1, "3",
-  "fuel_own_above_qty",               1, NA,
-  "heads_not_one",                    1, NA,
   "nobody_cooks",                     1, NA,
-  "cook_hours_high",                  1, NA,
+  "zero_cooking_hours",               1, NA,
+  "long_cooking_hours",               1, NA,
+  "long_firewood_collection",          1, NA,
+  "male_cooking_member",               1, NA,
   "child_cook",                       1, NA,
   "firewood_not_source",              1, NA,
+  "firewood_collected_not_own",        1, NA,
   "program_stove_not_confirmed",      1, "1",
-  "program_stove_not_used_30d",       1, NA,
-  "program_stove_not_observed",       1, NA
 )
 # Logic flags each scenario must raise (besides outliers, computed later)
 EXPECTED_LOGIC <- c(
   duration_short = "duration_short", many_short = "duration_short", duration_long = "duration_long",
-  start_end_date = "start_end_date", end_submission_date = "end_submission_date",
-  share_sum_off = "share_sum_off", share_all_with_other_stove = "share_all_with_other_stove",
-  events_below_days = "events_below_days", stove_fuel_mismatch = "stove_fuel_mismatch",
+  end_submission_date = "end_submission_date",
+  share_sum_high = "share_sum_high", stove_fuel_mismatch = "stove_fuel_mismatch",
+  multiple_stoves_received = "received_multiple_stoves",
   used_but_not_working = "used_but_not_working",
   fuel_unit_kwh_not_electricity = "fuel_unit_kwh_not_electricity",
-  fuel_unit_cylinder_not_gas = "fuel_unit_cylinder_not_gas", fuel_own_above_qty = "fuel_own_above_qty",
-  heads_not_one = "heads_not_one", nobody_cooks = "nobody_cooks", cook_hours_high = "cook_hours_high",
-  child_cook = "child_cook", firewood_not_source = "firewood_not_source",
-  program_stove_not_confirmed = "program_stove_not_confirmed",
-  program_stove_not_used_30d = "program_stove_not_used_30d", program_stove_not_observed = "program_stove_not_observed"
+  fuel_unit_cylinder_not_gas = "fuel_unit_cylinder_not_gas",
+  nobody_cooks = "nobody_cooks", zero_cooking_hours = "zero_cooking_hours",
+  long_cooking_hours = "long_cooking_hours", long_firewood_collection = "long_firewood_collection",
+  male_cooking_member = "male_cooking_member", child_cook = "child_cook",
+  firewood_not_source = "firewood_ownership_mismatch",
+  firewood_collected_not_own = "firewood_ownership_mismatch",
+  program_stove_not_confirmed = "program_stove_not_confirmed"
 )
 FIRST <- c("Alice", "Jean", "Marie", "Eric", "Claudine", "Patrick", "Diane", "Olivier", "Grace", "Emmanuel")
 LAST  <- c("Testname", "Sample", "Fictive", "Example", "Placeholder")
@@ -164,7 +173,6 @@ UNIT_OF <- c("3" = "1", "6" = "6", "1" = "3")       # energy source -> usual uni
 make_sub <- function(h, day, start_hm, dur_min, k = 1) {
   sc <- h$scenario; p <- h$stove_type
   start <- as.POSIXct(paste(day, start_hm), tz = TZ)
-  if (sc == "start_end_date") start <- as.POSIXct(paste(day, "23:40"), tz = TZ)
   end <- start + dur_min * 60
   sub_delay <- if (sc == "end_submission_date") 3 * 86400 else 3600 * u(1, 5)
   s <- list(KEY = paste0("uuid:", h$householdid_key, "-", k), SubmissionDate = end + sub_delay,
@@ -184,12 +192,12 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
   if (sc == "child_cook") c_n <- max(1, c_n)
   n_ad <- m - 1 - c_n
   rel <- c("1", rep("3", c_n), rep(c("2", "8"), length.out = n_ad)[seq_len(n_ad)])
-  if (sc == "heads_not_one") rel[m] <- "1"
   age <- c(u(30, 70), round(runif(c_n, 3, 17)), round(runif(n_ad, 18, 60)))
   if (sc == "child_cook") age[2] <- CHILD_COOK_AGE - 2
   dob <- as.Date(day) - round(age * 365.25 + runif(m, 10, 300))
   age <- floor(as.numeric(as.Date(day) - dob) / 365.25)       # as the form's member_age calculate
   sex <- c("2", as.character(sample(1:2, m - 1, TRUE)))
+  if (sc == "male_cooking_member") sex[1] <- "1"
   first <- sample(FIRST, m, TRUE); last <- sample(LAST, 1)
 
   s$A1_1 <- m
@@ -208,17 +216,18 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
   # Section B: program stove, stacking, stove loop with nested fuel loop
   confirm <- sc != "program_stove_not_confirmed"
   prog <- if (confirm) p else setdiff(c("1", "2", "3"), p)[1]
-  in_loop <- sc != "program_stove_not_used_30d"
-  stack <- in_loop && (runif(1) < 0.5 || sc == "share_all_with_other_stove") &&
-    !sc %in% c("share_sum_off", "firewood_not_source")
-  uses_firewood <- stack || !in_loop
+  in_loop <- TRUE
+  stack <- in_loop && (runif(1) < 0.5 || sc == "share_sum_high") &&
+    sc != "firewood_not_source"
+  uses_firewood <- stack || sc %in% c("long_firewood_collection", "firewood_collected_not_own")
 
   s$pull_stovetype <- p
-  s$ascent_confirm <- if (confirm) "1" else "0"
+  s$pull_stovetype_en <- unname(c("1" = "LPG", "2" = "LPG_PAYG", "3" = "EPC")[p])
+  s$ascent_confirm <- if (confirm) "1" else "2"
+  s$number_stoves_received <- if (sc == "multiple_stoves_received") "2" else "1"
   if (!confirm) s$received_stove_type <- prog
-  s$program_stove_type <- prog
 
-  stoves <- c(if (in_loop) prog, if (uses_firewood) "5")
+  stoves <- c(prog, if (uses_firewood) "5")
   s$stoves_used <- paste(stoves, collapse = " ")
   for (j in seq_along(stoves)) {
     st <- stoves[j]; is_prog <- st == prog
@@ -226,8 +235,8 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
     days <- if (is_prog) u(3, 7) else u(1, 3)
     events <- if (sc == "outlier_events" && is_prog) 95 else if (sc == "events_below_days" && is_prog) days - 1 else days * u(1, 2)
     share <- if (is_prog) {
-      if (sc == "share_sum_off") "4" else if (sc == "share_all_with_other_stove") "7" else if (stack) "5" else "7"
-    } else if (!in_loop) "7" else if (sc == "share_all_with_other_stove") "2" else "3"
+      if (sc == "share_sum_high") "7" else if (stack) "5" else "7"
+    } else if (sc == "share_sum_high") "5" else "3"
     fuel <- if (st == "5") "1" else if (sc == "stove_fuel_mismatch" && is_prog) "3" else FUEL_OF[[prog]]
 
     s[[sx("stove_type")]] <- st
@@ -249,6 +258,7 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
     if (sc == "outlier_gas_spend" && fuel == "3") spend <- 400000
     own <- if (fuel == "1") qty else 0
     if (sc == "fuel_own_above_qty" && is_prog) own <- qty + 1
+    if (sc == "firewood_collected_not_own" && fuel == "1") own <- 0
     s[[fx("fuel_type")]] <- fuel
     s[[fx("fuel_qty_7d")]] <- qty
     s[[fx("fuel_unit")]] <- unit
@@ -267,7 +277,8 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
     s[[cx("cooking_member_gender")]] <- sex[j]
     s[[cx("cooking_member_age")]] <- age[j]
     s[[cx("cooking_member_rel")]] <- rel[j]
-    s[[cx("cooking_hours_7d")]] <- if (sc == "cook_hours_high" && k2 == 1) 84 else u(5, 20)
+    s[[cx("cooking_hours_7d")]] <- if (sc == "zero_cooking_hours" && k2 == 1) 0 else
+      if (sc == "long_cooking_hours" && k2 == 1) 35 else u(5, 20)
   }
   s$members_firewood <- paste(fw_j, collapse = " ")
   for (k2 in seq_along(fw_j)) {
@@ -277,13 +288,10 @@ make_sub <- function(h, day, start_hm, dur_min, k = 1) {
     s[[wx("firewood_member_gender")]] <- sex[j]
     s[[wx("firewood_member_age")]] <- age[j]
     s[[wx("firewood_member_rel")]] <- rel[j]
-    s[[wx("firewood_hours_7d")]] <- u(2, 10)
+    s[[wx("firewood_hours_7d")]] <- if (sc == "long_firewood_collection") 22 else u(2, 10)
   }
 
   # Section E: validation
-  s$observe_stoves <- "1"
-  s$program_stove_seen <- if (sc == "program_stove_not_observed") "3" else "1"
-  s$usage_comment <- "Free text that the HFC must drop"
   s
 }
 

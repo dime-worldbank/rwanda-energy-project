@@ -1,7 +1,8 @@
 # ==============================================================================
 # 0.hfc_deidentify.R
-# Clean cooking HFC: builds the deidentified inputs that 1.hfc_main.R reads.
-# Run it first, and again whenever the export or preload changes.
+# Clean cooking HFC: builds deidentified inputs for synthetic test mode.
+# Pilot and live modes read the raw export and source preloads directly.
+# Rerun this for test mode whenever the synthetic export or preload changes.
 #
 # Allowlist (as in the midline HFC): a survey column is kept only if the form
 # defines it as a number, date, choice or calculate field, or as an "other

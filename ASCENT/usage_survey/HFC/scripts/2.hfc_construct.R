@@ -1,9 +1,9 @@
 # ==============================================================================
 # 2.hfc_construct.R
-# Clean cooking HFC: load the deidentified export, parse dates, filter fieldwork
-# start, special codes -> NA (continuous only), join enumerator / admin names and
-# the preload stove type (stratum), derive household-level variables from the
-# repeat groups, and find duplicates.
+# Clean cooking HFC: load the export, parse dates, classify and filter pilot/main
+# phases (or the synthetic test window), special codes -> NA (continuous only),
+# join enumerator / admin names and preload stove type (stratum), derive
+# household-level variables from repeat groups, and find duplicates.
 #
 # All survey columns are read as text; continuous fields are converted to
 # numbers. Choice codes stay text ("1", "0", "-77"), so checks compare to strings.
@@ -37,8 +37,26 @@
 # ---- 1. Helper functions -----------------------------------------------------
 
 read_preload <- function(file) {
-  df <- read_csv(file.path(preload_dir, file), col_types = cols(.default = col_character()),
-                 show_col_types = FALSE, name_repair = "unique_quiet")
+  if (HFC_MODE %in% c("pilot", "live")) {
+    df <- switch(file,
+      household_frame.csv = {
+        stoves <- read_csv(file.path(preload_dir, "stove_type.csv"),
+                           col_types = cols(.default = col_character()), show_col_types = FALSE)
+        households <- read_csv(file.path(preload_dir, "household_head.csv"),
+                               col_types = cols(.default = col_character()), show_col_types = FALSE)
+        stoves |> select(householdid_key, stove_type = stove_type_code) |>
+          left_join(households |> select(householdid_key, villageid_key), by = "householdid_key")
+      },
+      enumerators.csv = read_csv(file.path(preload_dir, ENUM_FILE),
+                                 col_types = cols(.default = col_character()), show_col_types = FALSE),
+      scope_villages.csv = read_csv(file.path(preload_dir, "scope_villages.csv"),
+                                    col_types = cols(.default = col_character()), show_col_types = FALSE),
+      stop("Unknown pilot preload: ", file)
+    )
+  } else {
+    df <- read_csv(file.path(preload_dir, file), col_types = cols(.default = col_character()),
+                   show_col_types = FALSE, name_repair = "unique_quiet")
+  }
   assert_no_identifying_cols(names(df), file)
   df
 }
@@ -89,9 +107,13 @@ field_depth       <- set_names(as.integer(form_fields_only$depth), form_fields_o
 continuous_fields <- form_survey$name[word(form_survey$type, 1) %in% c("integer", "decimal")]
 repeat_fields     <- names(field_depth)[field_depth > 0]
 
-export_path <- file.path(data_dir, paste0(FORM_ID, "_WIDE.csv"))
+export_path <- if (HFC_MODE %in% c("pilot", "live")) {
+  find_raw_export()
+} else {
+  file.path(data_dir, paste0(FORM_ID, "_WIDE.csv"))
+}
 raw <- read_csv(export_path, col_types = cols(.default = col_character()), show_col_types = FALSE)
-assert_no_identifying_cols(names(raw), "Survey export")
+if (HFC_MODE == "test") assert_no_identifying_cols(names(raw), "Survey export")
 
 enumerators     <- read_preload("enumerators.csv") |> select(enumeratorid_key, enumerator_key)
 villages        <- read_preload("scope_villages.csv") |>
@@ -103,12 +125,44 @@ message(sprintf("      export: %d submissions x %d columns", nrow(raw), ncol(raw
 
 # ---- 3. Construct ------------------------------------------------------------
 
+parse_export_datetime <- function(x) {
+  x <- stringr::str_squish(as.character(x))
+  x <- stringr::str_replace_all(x, c("오전" = "AM", "오후" = "PM"))
+  parsed <- lubridate::parse_date_time(
+    x,
+    orders = c("ymd p IMS", "mdy IMS p", "ymd HMS"),
+    locale = "C", tz = EXPORT_TZ, quiet = TRUE
+  )
+  lubridate::with_tz(parsed, TZ)
+}
+
 hfc_constr <- raw |>
-  mutate(across(c(SubmissionDate, starttime, endtime), \(x) with_tz(mdy_hms(x, tz = EXPORT_TZ), TZ)),
-         submissiondate = as_date(SubmissionDate),
-         startdate = as_date(starttime),
-         enddate = as_date(endtime)) |>
-  filter(startdate >= FIELDWORK_START)
+  mutate(across(c(SubmissionDate, starttime, endtime), parse_export_datetime),
+         submissiondate = lubridate::as_date(SubmissionDate, tz = TZ),
+         startdate = lubridate::as_date(starttime, tz = TZ),
+         enddate = lubridate::as_date(endtime, tz = TZ),
+         phase = classify_hfc_phase(submissiondate))
+
+if (HFC_MODE == "test") {
+  hfc_constr <- hfc_constr |> filter(submissiondate >= FIELDWORK_START)
+} else {
+  expected_phase <- if (HFC_MODE == "pilot") "pilot" else "main"
+  hfc_constr <- hfc_constr |> filter(phase == expected_phase)
+}
+
+if (!"program_stove_type" %in% names(hfc_constr)) {
+  if (!"pull_stovetype" %in% names(hfc_constr)) {
+    stop("Survey export is missing program_stove_type and pull_stovetype.")
+  }
+  pull_stovetype_en <- if ("pull_stovetype_en" %in% names(hfc_constr)) {
+    hfc_constr$pull_stovetype_en
+  } else {
+    rep(NA_character_, nrow(hfc_constr))
+  }
+  hfc_constr$program_stove_type <- program_stove_code(pull_stovetype_en, hfc_constr$pull_stovetype)
+  n_unmapped <- sum(!is.na(pull_stovetype_en) & is.na(hfc_constr$program_stove_type))
+  if (n_unmapped > 0) warning(n_unmapped, " submission(s) have an unrecognized pull_stovetype_en value.")
+}
 
 # Continuous fields (and their repeat instances) -> numbers; special codes -> NA
 cont_cols <- unlist(map(continuous_fields, \(f) rep_cols(names(hfc_constr), f)))
@@ -124,8 +178,7 @@ hfc_constr <- hfc_constr |>
   mutate(stove_group = unname(STOVE_TYPES[stove_type]),
          located = locate %in% "1",
          consented = consent %in% "1",
-         # The form has no finish field: observe_stoves is the last required question
-         complete = located & consented & !is.na(observe_stoves),
+         complete = located & consented & finish %in% "1",
          survey_min = survey_duration / 60)
 
 n_no_stratum <- sum(is.na(hfc_constr$stove_group))
@@ -151,10 +204,7 @@ stove_hh <- stoves_long |>
   summarise(n_stoves_used_7d      = sum(used),
             share_sum             = if (any(used)) sum(share_mid[used], na.rm = TRUE) else NA_real_,
             max_share_used        = if (any(used)) max(share_mid[used], na.rm = TRUE) else NA_real_,
-            any_share_all         = any(cooking_share %in% "7" & used),
             trad_used_7d          = any(stove_type %in% TRADITIONAL_STOVES & used),
-            firewood_source       = any(has_code(stove_fuels, "1")),
-            n_events_below_days   = sum(used & !is.na(events) & events < days),
             n_used_not_working    = sum(used & stove_working %in% "0"),
             n_stove_fuel_mismatch = sum(fuel_mismatch),
             .by = KEY)
@@ -172,7 +222,8 @@ fuels_long <- rep_wide(hfc_constr, c("fuel_type", "fuel_unit", "fuel_qty_7d", "f
 fuel_hh <- fuels_long |>
   summarise(kwh_nonelec     = sum(fuel_unit %in% "6" & !fuel_type %in% "6"),
             cyl_nongas      = sum(fuel_unit %in% "5" & !fuel_type %in% "3"),
-            n_own_above_qty = sum(!is.na(own) & !is.na(qty) & own > qty),
+            uses_firewood   = any(fuel_type %in% "1", na.rm = TRUE),
+            any_own_firewood = any(fuel_type %in% "1" & !is.na(own) & own > 0, na.rm = TRUE),
             .by = KEY)
 
 ## 4.3 Household roster and time use
@@ -180,12 +231,26 @@ roster_long <- rep_wide(hfc_constr, c("rel_to_hhh", "member_gender", "member_age
 roster_hh <- roster_long |>
   summarise(n_roster = n(), n_heads = sum(rel_to_hhh %in% "1"), .by = KEY)
 
-cook_long <- rep_wide(hfc_constr, c("cooking_member_index", "cooking_member_age", "cooking_hours_7d"))
+cook_long <- rep_wide(hfc_constr, c("cooking_member_index", "cooking_member_gender",
+                                    "cooking_member_age", "cooking_hours_7d"))
 cook_hh <- cook_long |>
   summarise(max_cook_hours = suppressWarnings(max(as.numeric(cooking_hours_7d), na.rm = TRUE)),
+            n_zero_cook_hours = sum(as.numeric(cooking_hours_7d) == 0, na.rm = TRUE),
+            n_long_cook_hours = sum(as.numeric(cooking_hours_7d) >= COOK_HOURS_HARD_LIMIT, na.rm = TRUE),
+            n_male_cooks = sum(cooking_member_gender %in% "1", na.rm = TRUE),
             n_child_cook = sum(as.numeric(cooking_member_age) < CHILD_COOK_AGE, na.rm = TRUE),
             .by = KEY) |>
   mutate(max_cook_hours = if_else(is.finite(max_cook_hours), max_cook_hours, NA_real_))
+
+firewood_long <- rep_long(hfc_constr, "firewood_hours_7d") |>
+  mutate(firewood_hours = suppressWarnings(as.numeric(firewood_hours_7d)))
+firewood_hh <- firewood_long |>
+  summarise(n_long_firewood_hours = sum(firewood_hours > FIREWOOD_HOURS_HARD_LIMIT, na.rm = TRUE),
+            .by = KEY)
+
+if (!"number_stoves_received" %in% names(hfc_constr)) {
+  hfc_constr$number_stoves_received <- NA_character_
+}
 
 ## 4.4 Back to one row per submission
 hfc_constr <- hfc_constr |>
@@ -194,12 +259,20 @@ hfc_constr <- hfc_constr |>
   left_join(fuel_hh, by = "KEY") |>
   left_join(roster_hh, by = "KEY") |>
   left_join(cook_hh, by = "KEY") |>
-  mutate(across(c(n_stoves_used_7d, n_events_below_days, n_used_not_working, n_stove_fuel_mismatch,
-                  kwh_nonelec, cyl_nongas, n_own_above_qty, n_roster, n_heads, n_child_cook), \(x) coalesce(x, 0L)),
-         across(c(any_share_all, trad_used_7d, firewood_source, prog_in_loop), \(x) coalesce(x, FALSE)),
+  left_join(firewood_hh, by = "KEY") |>
+  mutate(across(c(n_stoves_used_7d, n_used_not_working, n_stove_fuel_mismatch,
+                  kwh_nonelec, cyl_nongas, n_roster, n_heads, n_zero_cook_hours,
+                  n_long_cook_hours, n_male_cooks, n_child_cook, n_long_firewood_hours), \(x) coalesce(x, 0L)),
+         across(c(uses_firewood, any_own_firewood, trad_used_7d, prog_in_loop), \(x) coalesce(x, FALSE)),
+         collected_firewood = coalesce(members_firewood, "") != "",
+         firewood_consistency_issue = !(
+           ( collected_firewood &  uses_firewood &  any_own_firewood) |
+             (!collected_firewood &  uses_firewood & !any_own_firewood) |
+             (!collected_firewood & !uses_firewood & !any_own_firewood)
+         ),
+         received_multiple_stoves = coalesce(as.numeric(number_stoves_received) > 1, FALSE),
          prog_top_share = coalesce(prog_days_7d > 0 & prog_share >= max_share_used, FALSE),
          any_cook       = coalesce(members_cooking, "") != "",
-         any_firewood   = coalesce(members_firewood, "") != "",
          # Operational days per year, annualised from the last 7 days (no seasonality in the form)
          op_days_year   = coalesce(prog_days_7d, 0) * 365 / 7)
 
@@ -212,14 +285,18 @@ duration_data <- hfc_constr |>
   arrange(submissiondate)
 
 duplicates <- hfc_constr |>
-  filter(consented) |>
-  mutate(n = n(), .by = hh_id) |>
+  filter(!is.na(hh_id), str_squish(as.character(hh_id)) != "") |>
+  mutate(hh_id = as.character(hh_id), n = n(), .by = hh_id) |>
   filter(n > 1) |>
-  select(KEY, hh_id, n, enumerator, enumerator_key, district_key, sector_key, cell_key, village_key,
-         starttime, submissiondate) |>
-  arrange(hh_id, starttime)
+  transmute(submission_date = lubridate::as_date(submissiondate),
+            KEY, hh_id,
+            village_key, cell_key, sector_key, district_key,
+            enumerator_code = enumerator,
+            enumerator_name = enumerator_key,
+            n_duplicates = n) |>
+  arrange(submission_date, hh_id, KEY)
 
-add_flags(duplicates, "2.hfc_construct: duplicate", detail = "multiple consented submissions for hh_id")
+add_flags(duplicates, "2.hfc_construct: duplicate", detail = "multiple submissions for hh_id")
 
 hfc_outputs$duration_data <- duration_data
 hfc_outputs$duplicates    <- duplicates

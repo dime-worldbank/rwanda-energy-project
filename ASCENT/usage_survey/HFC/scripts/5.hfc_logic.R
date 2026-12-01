@@ -27,56 +27,31 @@ flag_rows <- function(check, kind, issue, cond) {
 # ---- 2. Checks: logic ----------------------------------------------------------
 
 logic_data <- bind_rows(
-  # Dates and durations
-  flag_rows("start_end_date", "inconsistent", "End date differs from start date", startdate != enddate),
-  flag_rows("end_submission_date", "inconsistent",
-            sprintf("Uploaded %g or more days after the survey ended", UPLOAD_DELAY_DAYS),
-            as.numeric(submissiondate - enddate) >= UPLOAD_DELAY_DAYS),
-  flag_rows("duration_short", "inconsistent", sprintf("Consented survey shorter than %g min", DURATION_MIN),
-            consented & survey_min < DURATION_MIN),
-  flag_rows("duration_long", "inconsistent", sprintf("Consented survey longer than %g min", DURATION_MAX),
+  # Retained long-survey check is soft; only requested checks are included below.
+  flag_rows("duration_long", "verify", sprintf("Consented survey longer than %g min", DURATION_MAX),
             consented & survey_min > DURATION_MAX),
 
-  # Stove loop
-  flag_rows("share_sum_off", "inconsistent",
-            sprintf("Cooking shares across stoves used add up to <%g%% or >%g%%", SHARE_SUM_RANGE[1], SHARE_SUM_RANGE[2]),
-            !is.na(share_sum) & (share_sum < SHARE_SUM_RANGE[1] | share_sum > SHARE_SUM_RANGE[2])),
-  flag_rows("share_all_with_other_stove", "inconsistent", "One stove does 'all' cooking but another stove was used",
-            any_share_all & n_stoves_used_7d > 1),
-  flag_rows("events_below_days", "inconsistent", "A stove has fewer cooking events than days used in the last 7 days",
-            n_events_below_days > 0),
-  flag_rows("stove_fuel_mismatch", "inconsistent",
-            "LPG / PAYG LPG stove used without gas, or EPC used without electricity",
-            n_stove_fuel_mismatch > 0),
+  # Hard checks
+  flag_rows("received_multiple_stoves", "inconsistent", "Household received more than one ASCENT stove",
+            received_multiple_stoves),
+  flag_rows("zero_cooking_hours", "inconsistent", "A cooking member reports zero cooking hours in the last 7 days",
+            n_zero_cook_hours > 0),
+  flag_rows("long_cooking_hours", "inconsistent", sprintf("A cooking member reports at least %g hours in the last 7 days", COOK_HOURS_HARD_LIMIT),
+            n_long_cook_hours > 0),
+  flag_rows("long_firewood_collection", "inconsistent", sprintf("A member reports more than %g firewood-collection hours in the last 7 days", FIREWOOD_HOURS_HARD_LIMIT),
+            n_long_firewood_hours > 0),
+  flag_rows("firewood_ownership_mismatch", "inconsistent",
+            "Firewood was collected but no firewood use was reported as own-collected",
+            firewood_consistency_issue),
+
+  # Soft checks
   flag_rows("used_but_not_working", "verify", "A stove used in the last 7 days is reported as not working",
             n_used_not_working > 0),
-
-  # Fuel loop
-  flag_rows("fuel_unit_kwh_not_electricity", "inconsistent", "Kilowatt-hours reported for a fuel other than electricity",
-            kwh_nonelec > 0),
-  flag_rows("fuel_unit_cylinder_not_gas", "inconsistent", "Cylinder reported for a fuel other than gas", cyl_nongas > 0),
-  flag_rows("fuel_own_above_qty", "inconsistent", "Own production of a fuel is larger than the quantity used",
-            n_own_above_qty > 0),
-
-  # Roster and time use
-  flag_rows("heads_not_one", "inconsistent", "Household roster does not have exactly one household head",
-            consented & n_roster > 0 & n_heads != 1),
-  flag_rows("nobody_cooks", "inconsistent", "A stove was used in the last 7 days but no member cooked (complete surveys)",
-            complete & n_stoves_used_7d > 0 & !any_cook),
-  flag_rows("cook_hours_high", "verify", sprintf("A member cooked more than %g hours in the last 7 days", COOK_HOURS_MAX),
-            coalesce(max_cook_hours > COOK_HOURS_MAX, FALSE)),
+  flag_rows("male_cooking_member", "verify", "At least one male member is reported as cooking",
+            n_male_cooks > 0),
   flag_rows("child_cook", "verify", sprintf("A member younger than %g cooked in the last 7 days", CHILD_COOK_AGE),
-            n_child_cook > 0),
-  flag_rows("firewood_not_source", "verify", "A member collected firewood but no stove uses firewood",
-            any_firewood & !firewood_source),
+            n_child_cook > 0)
 
-  # Program stove verification (soft: these are results too, but worth a call)
-  flag_rows("program_stove_not_confirmed", "verify", "Household does not confirm the stove type on the beneficiary list",
-            ascent_confirm %in% "0"),
-  flag_rows("program_stove_not_used_30d", "verify", "Program stove not among the stoves used in the last 30 days",
-            !is.na(program_stove_type) & !prog_in_loop),
-  flag_rows("program_stove_not_observed", "verify", "Program stove not observed, or observed but not usable",
-            program_stove_seen %in% c("2", "3"))
 ) |>
   arrange(kind, check, submissiondate)
 
@@ -105,8 +80,19 @@ logic_summary <- logic_data |>
 
 # ---- 4. Export ---------------------------------------------------------------
 
-hfc_outputs$logic_data    <- logic_data
-hfc_outputs$logic_summary <- logic_summary
+inconsistency_data <- logic_data |> filter(kind == "inconsistent")
+verify_data <- logic_data |> filter(kind == "verify")
+
+checks_summary <- logic_summary |>
+  filter(!str_detect(check, "any_(inconsistent|verify)$")) |>
+  mutate(section = if_else(kind == "verify", "Soft check", "Hard check")) |>
+  arrange(match(section, c("Hard check", "Soft check")), desc(total))
+
+hfc_outputs$logic_data         <- logic_data
+hfc_outputs$logic_summary      <- logic_summary
+hfc_outputs$checks_summary     <- checks_summary
+hfc_outputs$inconsistency_data <- inconsistency_data
+hfc_outputs$verify_data        <- verify_data
 
 message(sprintf("      %d logic flags; %d submissions inconsistent (%.1f%%), %d to verify (%.1f%%)",
                 nrow(logic_data), n_inconsistent_sub, 100 * n_inconsistent_sub / nrow(hfc_constr),

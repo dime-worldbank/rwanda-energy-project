@@ -39,8 +39,7 @@ TODAY     <- Sys.Date()
 CONTACT_COLS <- c(hh_head_name = "hh_head_name", primary_phone = "phone_clean", secondary_phone = "phone2_clean")
 
 # Lowest number first; then the survey with most flags; then at random (seeded)
-FLAG_PRIORITY <- c(program_stove_not_used_30d = 1, program_stove_not_confirmed = 1, program_stove_not_observed = 2,
-                   used_but_not_working = 2, duplicate = 3, outlier = 4, child_cook = 5,
+FLAG_PRIORITY <- c(used_but_not_working = 2, duplicate = 3, outlier = 4, child_cook = 5,
                    duration_short = 9)
 OTHER_PRIORITY <- 7
 SEED <- 20261104
@@ -51,13 +50,10 @@ hard_sheet   <- paste0("hardcheck_", format(TODAY, "%Y%m%d"))
 out_path     <- file.path(checks_dir, "backcheck_list.xlsx")
 
 VERIFY_FLAGS <- c(
-  "program_stove_not_used_30d",
-  "program_stove_not_confirmed",
-  "program_stove_not_observed",
   "used_but_not_working",
-  "child_cook",
-  "cook_hours_high",
-  "firewood_not_source"
+  "duration_long",
+  "male_cooking_member",
+  "child_cook"
 )
 
 

@@ -6,7 +6,8 @@
 # copied to share_dir (shared with the survey firm); the previous one there goes
 # to share_dir/archive.
 #
-# Run 0.hfc_deidentify.R first. Then, from the repo root:
+# Pilot/live read the raw SurveyCTO export and source preloads directly. Test mode
+# requires 0.hfc_deidentify.R first. From the repo root:
 #   Rscript ASCENT/usage_survey/HFC/scripts/1.hfc_main.R
 #
 # Same structure as RCT_data/midline/HFC (EAQIP midline). Differences: strata are
@@ -65,17 +66,25 @@ SHARE_MID <- c("1" = 5, "2" = 15, "3" = 25, "4" = 50, "5" = 75, "6" = 95, "7" = 
 SHARE_SUM_RANGE <- c(60, 140)    # sum of shares across stoves used in the last 7 days
 COOK_HOURS_MAX <- 70             # weekly cooking hours of one member worth verifying
 CHILD_COOK_AGE <- 10             # TBD: a cooking member younger than this is worth verifying
+COOK_HOURS_HARD_LIMIT <- 35     # 5 hours per day over the last 7 days
+FIREWOOD_HOURS_HARD_LIMIT <- 21 # 3 hours per day over the last 7 days
 
 if (is.na(FIELDWORK_START) || anyNA(c(DURATION_MIN, DURATION_MAX))) {
   stop("Config constants still TBD for HFC_MODE = '", HFC_MODE, "' (FIELDWORK_START in hfc_config.R).")
 }
 
-required_inputs <- c(file.path(data_dir, paste0(FORM_ID, "_WIDE.csv")),
-                     file.path(preload_dir, c("household_frame.csv", "scope_villages.csv", "enumerators.csv")))
+required_inputs <- if (HFC_MODE %in% c("pilot", "live")) {
+  c(find_raw_export(),
+    file.path(preload_dir, c("household_head.csv", "scope_villages.csv",
+                             ENUM_FILE, "stove_type.csv")))
+} else {
+  c(file.path(data_dir, paste0(FORM_ID, "_WIDE.csv")),
+    file.path(preload_dir, c("household_frame.csv", "scope_villages.csv", "enumerators.csv")))
+}
 missing_inputs <- required_inputs[!file.exists(required_inputs)]
 if (length(missing_inputs) > 0) {
-  stop("Deidentified inputs missing:\n", paste0("  - ", missing_inputs, collapse = "\n"),
-       "\nRun ASCENT/usage_survey/HFC/scripts/0.hfc_deidentify.R first.")
+  stop("Required HFC inputs missing:\n", paste0("  - ", missing_inputs, collapse = "\n"),
+  if (HFC_MODE == "test") "\nRun ASCENT/usage_survey/HFC/scripts/0.hfc_deidentify.R first." else "")
 }
 
 FORM_VERSION_TEXT <- read_excel(form_path, "settings", col_types = "text")$version[1]
@@ -121,11 +130,17 @@ archive_old <- function(path) {
   invisible(ok)
 }
 
-# Archive the old file, then write the new one; if it is open in Excel, write a time-stamped copy
+# Archive the old file, then write the new; if it is open in Excel, write a time-stamped copy
 save_current <- function(path, write_fun) {
-  archive_old(path)
+  archived <- archive_old(path)
+  if (file.exists(path) && !isTRUE(archived)) {
+    alt <- sub("\\.xlsx$", paste0("_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".xlsx"), path)
+    warning("Could not archive ", basename(path), "; saved ", basename(alt), " instead.")
+    write_fun(alt)
+    return(alt)
+  }
   tryCatch({ write_fun(path); path }, error = \(e) {
-    alt <- sub("\\.xlsx$", paste0("_", format(Sys.time(), "%H%M"), ".xlsx"), path)
+    alt <- sub("\\.xlsx$", paste0("_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".xlsx"), path)
     warning("Could not write ", basename(path), " (open in Excel?); saved ", basename(alt), " instead.")
     write_fun(alt)
     alt
