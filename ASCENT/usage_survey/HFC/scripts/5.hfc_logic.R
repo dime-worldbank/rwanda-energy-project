@@ -16,42 +16,46 @@
 
 # ---- 1. Helper functions -----------------------------------------------------
 
-flag_rows <- function(check, kind, issue, cond) {
+# Hard = "inconsistent", soft = "verify"; row order is the dashboard numbering
+CHECK_DEFS <- tribble(
+  ~check,                      ~kind,          ~issue,
+  "firewood_no_source",        "inconsistent", "Use firewood but do not report buying & collecting firewoods",
+  "received_multiple_stoves",  "inconsistent", "Household received more than one ASCENT stove",
+  "zero_cooking_hours",        "inconsistent", "A member reports cooking for 0 hours in the last 7 days",
+  "long_cooking_hours",        "inconsistent", sprintf("A member reports cooking for %g hours or more in the last 7 days", COOK_HOURS_HARD_LIMIT),
+  "long_firewood_collection",  "inconsistent", sprintf("A member reports collecting firewood for %g hours or more in the last 7 days", FIREWOOD_HOURS_HARD_LIMIT),
+  "used_but_not_working",      "inconsistent", "stove reported as not working is being used",
+  "only_male_cook",            "verify",       "Only member reported cooking is male",
+  "child_cook",                "verify",       sprintf("If listed cooking member is under %g", CHILD_COOK_AGE),
+  "duration_long",             "verify",       sprintf("Survey duration is %g minutes or longer", DURATION_MAX),
+  "name_not_found",            "verify",       "Customer name not found survey roaster"
+)
+
+flag_rows <- function(check, cond) {
+  def <- CHECK_DEFS[CHECK_DEFS$check == check, ]
   hfc_constr |>
     filter({{ cond }}) |>
     transmute(KEY, hh_id, enumerator, enumerator_key, district_key, village_key, submissiondate,
-              stove_group, check = paste0("5.hfc_logic: ", check), kind, issue)
+              stove_group, check = paste0("5.hfc_logic: ", def$check), kind = def$kind, issue = def$issue)
 }
 
 
 # ---- 2. Checks: logic ----------------------------------------------------------
 
 logic_data <- bind_rows(
-  # Retained long-survey check is soft; only requested checks are included below.
-  flag_rows("duration_long", "verify", sprintf("Consented survey longer than %g min", DURATION_MAX),
-            consented & survey_min > DURATION_MAX),
-
   # Hard checks
-  flag_rows("received_multiple_stoves", "inconsistent", "Household received more than one ASCENT stove",
-            received_multiple_stoves),
-  flag_rows("zero_cooking_hours", "inconsistent", "A cooking member reports zero cooking hours in the last 7 days",
-            n_zero_cook_hours > 0),
-  flag_rows("long_cooking_hours", "inconsistent", sprintf("A cooking member reports at least %g hours in the last 7 days", COOK_HOURS_HARD_LIMIT),
-            n_long_cook_hours > 0),
-  flag_rows("long_firewood_collection", "inconsistent", sprintf("A member reports more than %g firewood-collection hours in the last 7 days", FIREWOOD_HOURS_HARD_LIMIT),
-            n_long_firewood_hours > 0),
-  flag_rows("firewood_ownership_mismatch", "inconsistent",
-            "Firewood was collected but no firewood use was reported as own-collected",
-            firewood_consistency_issue),
+  flag_rows("firewood_no_source", firewood_no_source),
+  flag_rows("received_multiple_stoves", received_multiple_stoves),
+  flag_rows("zero_cooking_hours", n_zero_cook_hours > 0),
+  flag_rows("long_cooking_hours", n_long_cook_hours > 0),
+  flag_rows("long_firewood_collection", n_long_firewood_hours > 0),
+  flag_rows("used_but_not_working", n_used_not_working > 0),
 
   # Soft checks
-  flag_rows("used_but_not_working", "verify", "A stove used in the last 7 days is reported as not working",
-            n_used_not_working > 0),
-  flag_rows("male_cooking_member", "verify", "At least one male member is reported as cooking",
-            n_male_cooks > 0),
-  flag_rows("child_cook", "verify", sprintf("A member younger than %g cooked in the last 7 days", CHILD_COOK_AGE),
-            n_child_cook > 0)
-
+  flag_rows("only_male_cook", only_male_cook),
+  flag_rows("child_cook", n_child_cook > 0),
+  flag_rows("duration_long", consented & survey_min > DURATION_MAX),
+  flag_rows("name_not_found", name_not_found %in% TRUE)
 ) |>
   arrange(kind, check, submissiondate)
 

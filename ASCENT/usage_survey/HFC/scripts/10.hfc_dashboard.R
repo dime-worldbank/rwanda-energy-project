@@ -90,6 +90,13 @@ submission_totals <- c(
   sum(hfc_constr$consent %in% "1"),
   sum(hfc_constr$locate %in% "1" & hfc_constr$consent %in% "1" & hfc_constr$finish %in% "1")
 )
+latest_rows <- hfc_constr[hfc_constr$submissiondate == max(hfc_constr$submissiondate), ]
+latest_totals <- c(
+  nrow(latest_rows),
+  sum(latest_rows$locate %in% "1"),
+  sum(latest_rows$consent %in% "1"),
+  sum(latest_rows$locate %in% "1" & latest_rows$consent %in% "1" & latest_rows$finish %in% "1")
+)
 key_rates <- tibble(
   indicator = c("Attempted", "Reached", "Consented", "Completed"),
   definition = c("All valid submissions in the fieldwork window",
@@ -97,34 +104,34 @@ key_rates <- tibble(
                  "Household reached and consented during submission (locate = 1, consent = 1)",
                  "Household reached, consented, and completed during submission (locate = 1, consent = 1, finish = 1)"),
   daily_average = round(submission_totals / submission_days, 1),
-  total = submission_totals
+  total = submission_totals,
+  latest_day = latest_totals
 )
 
 progress_stove    <- hfc_outputs$stove_data |>
   select(treatment, target, total_submissions, total_completed, ascent_confirmed)
 
+noreach_choices <- read_excel(form_path, "choices", col_types = "text", .name_repair = "unique_quiet") |>
+  filter(list_name == "noreach") |>
+  transmute(code = value, reason = `label:English`)
+noreach_codes <- hfc_constr$noreach[hfc_constr$locate %in% "0"]
+noreach_block <- noreach_choices |>
+  mutate(submissions = map_int(code, \(cd) sum(noreach_codes %in% cd))) |>
+  select(-code) |>
+  add_row(reason = "No reason recorded", submissions = sum(!noreach_codes %in% noreach_choices$code)) |>
+  add_row(reason = "Total not reached (locate = 0)", submissions = length(noreach_codes)) |>
+  mutate(pct_of_not_reached = share_pct(submissions, rep(length(noreach_codes), n())))
+
 last_day <- max(hfc_constr$submissiondate)
-check_order <- c(
-  "5.hfc_logic: firewood_ownership_mismatch",
-  "5.hfc_logic: received_multiple_stoves",
-  "5.hfc_logic: zero_cooking_hours",
-  "5.hfc_logic: long_cooking_hours",
-  "5.hfc_logic: long_firewood_collection",
-  "5.hfc_logic: male_cooking_member",
-  "5.hfc_logic: child_cook",
-  "5.hfc_logic: used_but_not_working",
-  "5.hfc_logic: duration_long"
-)
-logic_block <- hfc_outputs$checks_summary |>
-  select(check, section, issue, total) |>
-  left_join(hfc_outputs$logic_data |> filter(submissiondate == last_day) |> count(check, name = "latest_day"),
+logic_block <- CHECK_DEFS |>
+  mutate(section = paste(if_else(kind == "inconsistent", "Hard check", "Soft check"), row_number()),
+         check = paste0("5.hfc_logic: ", check),
+         .by = kind) |>
+  left_join(hfc_outputs$logic_data |>
+              summarise(total = n(), latest_day = sum(submissiondate == last_day), .by = check),
             by = "check") |>
-  mutate(latest_day = coalesce(latest_day, 0L)) |>
-  arrange(match(section, c("Hard check", "Soft check")), match(check, check_order), issue) |>
-  group_by(section) |>
-  mutate(section = paste(section, row_number())) |>
-  ungroup() |>
-  select(-check)
+  mutate(across(c(total, latest_day), \(x) coalesce(x, 0L))) |>
+  select(section, issue, total, latest_day)
 DEF_LOGIC <- c(section = "Hard check: contradictory or implausible response; Soft check: review-worthy response",
                issue = "Logic flag (detail: inconsistency_data or verify_data)", total = "Submissions with this flag",
                latest_day = paste("On submissions of", last_day))
@@ -150,7 +157,10 @@ openxlsx::writeData(wb, DASH_SHEET, startRow = 2, startCol = 1, x = sprintf(
 openxlsx::addStyle(wb, DASH_SHEET, st_note, rows = 2, cols = 1)
 
 b <- write_block(wb, "Key rates", key_rates, 4,
-                 notes = "Counts are submission rows; repeated submissions for the same household are included.")
+                 notes = c("Counts are submission rows; repeated submissions for the same household are included.",
+                           paste("latest_day: submissions on", max(hfc_constr$submissiondate), "(the most recent submission date).")))
+b <- write_block(wb, "Not reached: reasons", noreach_block, b$next_row,
+                 notes = "Submissions with locate = 0. One reason per submission, so the reasons add up to the total.")
 b <- write_block(wb, "Progress by stove type", progress_stove, b$next_row, defs = DEF_PROGRESS)
 b <- write_block(wb, "Checks", logic_block, b$next_row, defs = DEF_LOGIC)
 b <- write_block(wb, "Usage parameters (preliminary, unweighted)", usage_block, b$next_row,

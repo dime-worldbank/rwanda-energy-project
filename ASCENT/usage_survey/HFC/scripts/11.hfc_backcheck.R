@@ -50,10 +50,10 @@ hard_sheet   <- paste0("hardcheck_", format(TODAY, "%Y%m%d"))
 out_path     <- file.path(checks_dir, "backcheck_list.xlsx")
 
 VERIFY_FLAGS <- c(
-  "used_but_not_working",
   "duration_long",
-  "male_cooking_member",
-  "child_cook"
+  "only_male_cook",
+  "child_cook",
+  "name_not_found"
 )
 
 

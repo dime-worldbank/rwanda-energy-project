@@ -28,14 +28,38 @@ enumerator_day <- hfc_constr |>
   mutate(submissiondate = format(submissiondate)) |>
   pivot_wider(names_from = submissiondate, values_from = n, values_fill = 0)
 
+enumerator_completed_day <- hfc_constr |>
+  filter(complete) |>
+  count(enumerator, submissiondate) |>
+  arrange(submissiondate) |>
+  mutate(submissiondate = paste0("completed_", format(submissiondate))) |>
+  pivot_wider(names_from = submissiondate, values_from = n, values_fill = 0)
+
 count_by_enum <- function(df, name) df |> count(enumerator, name = name)
+
+hard_check_columns <- logic_data |>
+  filter(kind == "inconsistent") |>
+  distinct(enumerator, KEY, check) |>
+  count(enumerator, check) |>
+  mutate(check = paste0("hard_check_", str_remove(check, "^5\\.hfc_logic: "))) |>
+  pivot_wider(names_from = check, values_from = n, values_fill = 0)
+
+soft_check_columns <- logic_data |>
+  filter(kind == "verify") |>
+  distinct(enumerator, KEY, check) |>
+  count(enumerator, check) |>
+  mutate(check = paste0("soft_check_", str_remove(check, "^5\\.hfc_logic: "))) |>
+  pivot_wider(names_from = check, values_from = n, values_fill = 0)
 
 enumerator_check <- hfc_constr |>
   summarise(enumerator_key = first(enumerator_key),
             n_submissions = n(),
             n_located = sum(located),
+            n_not_reached = sum(!located),
             n_consented = sum(consented),
+            n_not_consented = sum(located & !consented),
             n_complete = sum(complete),
+            n_not_finished = sum(located & consented & !complete),
             days_worked = n_distinct(submissiondate),
             mean_survey_min = round(mean(survey_min[consented]), 1),
             n_short = sum(consented & survey_min < DURATION_MIN, na.rm = TRUE),
@@ -45,7 +69,9 @@ enumerator_check <- hfc_constr |>
          consent_pct = round(100 * n_consented / n_located, 1),
          completion_pct = round(100 * n_complete / n_submissions, 1),
          completes_per_day = round(n_complete / days_worked, 1)) |>
-  left_join(count_by_enum(distinct(duplicates, enumerator, KEY), "n_duplicates"), by = "enumerator") |>
+  left_join(count_by_enum(hfc_constr |>
+                            filter(KEY %in% duplicates$KEY) |>
+                            distinct(enumerator, KEY), "n_duplicates"), by = "enumerator") |>
   left_join(count_by_enum(distinct(filter(logic_data, kind == "inconsistent"), enumerator, KEY), "n_inconsistent"),
             by = "enumerator") |>
   left_join(count_by_enum(distinct(filter(logic_data, kind == "verify"), enumerator, KEY), "n_verify"),
@@ -55,6 +81,9 @@ enumerator_check <- hfc_constr |>
          flag_low_consent = coalesce(consent_pct < 100 * CONSENT_TARGET, FALSE),
          flag_many_short = n_short >= SHORT_SURVEYS_ENUM_MIN) |>
   left_join(enumerator_day, by = "enumerator") |>
+  left_join(enumerator_completed_day, by = "enumerator") |>
+  left_join(hard_check_columns, by = "enumerator") |>
+  left_join(soft_check_columns, by = "enumerator") |>
   arrange(suppressWarnings(as.numeric(enumerator)))
 
 add_flags(enumerator_check |> filter(flag_low_consent), "6.hfc_enum: low_consent_rate",
@@ -64,7 +93,24 @@ add_flags(enumerator_check |> filter(flag_many_short), "6.hfc_enum: many_short_s
 
 enumerator_check <- enumerator_check |>
   rename(!!COL_SHORT := n_short, !!COL_LONG := n_long,
-         !!COL_LOW_CONSENT := flag_low_consent, !!COL_MANY_SHORT := flag_many_short)
+         !!COL_LOW_CONSENT := flag_low_consent, !!COL_MANY_SHORT := flag_many_short) |>
+  rename(enumerator_code = enumerator, enumerator_name = enumerator_key,
+         total_days_worked = days_worked,
+         total_submissions = n_submissions,
+         total_completed = n_complete,
+         average_completed_per_day = completes_per_day,
+         not_reached = n_not_reached,
+         not_consented = n_not_consented,
+         n_duplicates = n_duplicates,
+         not_finished = n_not_finished,
+         hard_checks = n_inconsistent,
+         soft_checks = n_verify) |>
+  select(enumerator_code, enumerator_name, total_days_worked,
+         total_submissions, total_completed, average_completed_per_day,
+         not_reached, not_consented, n_duplicates, not_finished,
+         hard_checks, soft_checks,
+         starts_with("hard_check_"), starts_with("soft_check_"),
+         starts_with("completed_"))
 
 
 # ---- 3. Export ---------------------------------------------------------------

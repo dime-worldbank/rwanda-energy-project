@@ -24,9 +24,9 @@
 #   share_sum         sum of cooking_share midpoints (SHARE_MID) over those stoves
 #   trad_used_7d      traditional stoves (TRADITIONAL_STOVES) used in the last 7 days
 #   n_events_below_days, n_used_not_working, n_stove_fuel_mismatch   (stove loop)
-#   kwh_nonelec, cyl_nongas, n_own_above_qty                         (fuel loop)
-#   n_roster, n_heads                                                (hh_roster)
-#   any_cook, max_cook_hours, n_child_cook, any_firewood             (time use)
+#   kwh_nonelec, cyl_nongas, firewood_no_source                      (fuel loop)
+#   n_roster, n_heads, name_not_found                                (hh_roster)
+#   any_cook, max_cook_hours, n_child_cook, only_male_cook           (time use)
 #
 # Sourced by 1.hfc_main.R. Outputs: hfc_constr, stoves_long, duration_data, duplicates
 #
@@ -114,6 +114,11 @@ export_path <- if (HFC_MODE %in% c("pilot", "live")) {
 }
 raw <- read_csv(export_path, col_types = cols(.default = col_character()), show_col_types = FALSE)
 if (HFC_MODE == "test") assert_no_identifying_cols(names(raw), "Survey export")
+
+if (any(str_detect(raw$hh_id, "[Ee]\\+"), na.rm = TRUE)) {
+  stop("hh_id in the export is in scientific notation (the CSV was saved from Excel), so no household matches the preload.\n",
+       "Download a fresh WIDE export from SurveyCTO and do not open and save it in Excel.", call. = FALSE)
+}
 
 enumerators     <- read_preload("enumerators.csv") |> select(enumeratorid_key, enumerator_key)
 villages        <- read_preload("scope_villages.csv") |>
@@ -218,12 +223,12 @@ prog_hh <- stoves_long |>
 
 ## 4.2 Fuel loop, nested in the stove loop (one row per submission x stove x fuel)
 fuels_long <- rep_wide(hfc_constr, c("fuel_type", "fuel_unit", "fuel_qty_7d", "fuel_spend_7d", "fuel_own_7d")) |>
-  mutate(qty = as.numeric(fuel_qty_7d), own = as.numeric(fuel_own_7d))
+  mutate(qty = as.numeric(fuel_qty_7d), own = as.numeric(fuel_own_7d),
+         spend = as.numeric(fuel_spend_7d))
 fuel_hh <- fuels_long |>
-  summarise(kwh_nonelec     = sum(fuel_unit %in% "6" & !fuel_type %in% "6"),
-            cyl_nongas      = sum(fuel_unit %in% "5" & !fuel_type %in% "3"),
-            uses_firewood   = any(fuel_type %in% "1", na.rm = TRUE),
-            any_own_firewood = any(fuel_type %in% "1" & !is.na(own) & own > 0, na.rm = TRUE),
+  summarise(kwh_nonelec         = sum(fuel_unit %in% "6" & !fuel_type %in% "6"),
+            cyl_nongas          = sum(fuel_unit %in% "5" & !fuel_type %in% "3"),
+            firewood_no_source  = any(fuel_type %in% "1" & own %in% 0 & spend %in% 0),
             .by = KEY)
 
 ## 4.3 Household roster and time use
@@ -237,7 +242,10 @@ cook_hh <- cook_long |>
   summarise(max_cook_hours = suppressWarnings(max(as.numeric(cooking_hours_7d), na.rm = TRUE)),
             n_zero_cook_hours = sum(as.numeric(cooking_hours_7d) == 0, na.rm = TRUE),
             n_long_cook_hours = sum(as.numeric(cooking_hours_7d) >= COOK_HOURS_HARD_LIMIT, na.rm = TRUE),
-            n_male_cooks = sum(cooking_member_gender %in% "1", na.rm = TRUE),
+            only_male_cook = {
+              g <- cooking_member_gender[!is.na(cooking_member_gender)]
+              length(g) > 0 && all(g == "1")
+            },
             n_child_cook = sum(as.numeric(cooking_member_age) < CHILD_COOK_AGE, na.rm = TRUE),
             .by = KEY) |>
   mutate(max_cook_hours = if_else(is.finite(max_cook_hours), max_cook_hours, NA_real_))
@@ -252,7 +260,61 @@ if (!"number_stoves_received" %in% names(hfc_constr)) {
   hfc_constr$number_stoves_received <- NA_character_
 }
 
-## 4.4 Back to one row per submission
+## 4.4 Household head name against roster names (names stay out of hfc_constr)
+clean_name <- function(x) {
+  x <- x |>
+    stringi::stri_trans_general("Latin-ASCII") |>
+    str_to_lower() |>
+    str_replace_all("[^a-z ]", " ") |>
+    str_squish()
+  x[which(str_detect(x, "^x+$"))] <- NA       # placeholder names like "xxx"
+  na_if(x, "")
+}
+
+sort_tokens <- function(x) {
+  ifelse(is.na(x), NA_character_,
+         map_chr(str_split(x, " "), \(t) paste(sort(t), collapse = " ")))
+}
+
+# Similarity of two cleaned names (0-1): best of word-order-free JW and word-level match
+name_score <- function(a, b) {
+  full <- 1 - stringdist::stringdist(sort_tokens(a), sort_tokens(b), method = "jw", p = 0.1)
+  token <- map2_dbl(a, b, \(x, y) {
+    if (is.na(x) || is.na(y)) return(NA_real_)
+    ty <- str_split_1(y, " ")
+    mean(map_dbl(str_split_1(x, " "), \(t) max(1 - stringdist::stringdist(t, ty, method = "jw", p = 0.1))))
+  })
+  pmax(full, token, na.rm = TRUE)
+}
+
+roster_name_cols <- str_subset(names(hfc_constr), "^roster_name_[0-9]+$")
+if (HFC_MODE != "test" && length(roster_name_cols) > 0) {
+  heads <- read_csv(file.path(preload_dir, "household_head.csv"),
+                    col_select = c(householdid_key, hh_head_name),
+                    col_types = cols(.default = col_character()), show_col_types = FALSE) |>
+    distinct(householdid_key, .keep_all = TRUE)
+  name_hh <- hfc_constr |>
+    select(KEY, hh_id, all_of(roster_name_cols)) |>
+    left_join(heads, by = c("hh_id" = "householdid_key")) |>
+    mutate(
+      head_clean = clean_name(hh_head_name),
+      head_best_score = pick(all_of(roster_name_cols)) |>
+        map(\(r) name_score(head_clean, clean_name(r))) |>
+        c(na.rm = TRUE) |>
+        do.call(what = pmax),
+      name_not_found = case_when(
+        is.na(head_clean)      ~ NA,    # no head name or placeholder
+        is.na(head_best_score) ~ TRUE,  # no roster names recorded
+        head_best_score < 0.85 ~ TRUE,
+        TRUE                   ~ FALSE
+      )
+    ) |>
+    select(KEY, name_not_found)
+} else {
+  name_hh <- tibble(KEY = character(), name_not_found = logical())
+}
+
+## 4.5 Back to one row per submission
 hfc_constr <- hfc_constr |>
   left_join(stove_hh, by = "KEY") |>
   left_join(prog_hh, by = "KEY") |>
@@ -260,16 +322,11 @@ hfc_constr <- hfc_constr |>
   left_join(roster_hh, by = "KEY") |>
   left_join(cook_hh, by = "KEY") |>
   left_join(firewood_hh, by = "KEY") |>
+  left_join(name_hh, by = "KEY") |>
   mutate(across(c(n_stoves_used_7d, n_used_not_working, n_stove_fuel_mismatch,
                   kwh_nonelec, cyl_nongas, n_roster, n_heads, n_zero_cook_hours,
-                  n_long_cook_hours, n_male_cooks, n_child_cook, n_long_firewood_hours), \(x) coalesce(x, 0L)),
-         across(c(uses_firewood, any_own_firewood, trad_used_7d, prog_in_loop), \(x) coalesce(x, FALSE)),
-         collected_firewood = coalesce(members_firewood, "") != "",
-         firewood_consistency_issue = !(
-           ( collected_firewood &  uses_firewood &  any_own_firewood) |
-             (!collected_firewood &  uses_firewood & !any_own_firewood) |
-             (!collected_firewood & !uses_firewood & !any_own_firewood)
-         ),
+                  n_long_cook_hours, n_child_cook, n_long_firewood_hours), \(x) coalesce(x, 0L)),
+         across(c(firewood_no_source, only_male_cook, trad_used_7d, prog_in_loop), \(x) coalesce(x, FALSE)),
          received_multiple_stoves = coalesce(as.numeric(number_stoves_received) > 1, FALSE),
          prog_top_share = coalesce(prog_days_7d > 0 & prog_share >= max_share_used, FALSE),
          any_cook       = coalesce(members_cooking, "") != "",
