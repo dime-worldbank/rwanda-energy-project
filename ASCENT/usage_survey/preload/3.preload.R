@@ -156,7 +156,7 @@ scope_villages <- sample_df |>
 
 household_head <- sample_df |>
   transmute(householdid_key,
-            household_id,
+            sample_status,
             villageid_key,
             village,
             hh_head_name = str_squish(str_c(coalesce(beneficiary_first_name, ""), coalesce(beneficiary_last_name, ""), sep = " ")),

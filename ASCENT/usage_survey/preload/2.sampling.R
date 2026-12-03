@@ -17,6 +17,8 @@
 #
 # Run from repo root:
 #   Rscript ASCENT/usage_survey/preload/2.sampling.R
+# Extend the existing pilot sample without redrawing it:
+#   Set SAMPLING_MODE=pilot_extension before running this script.
 # ==============================================================================
 
 
@@ -38,9 +40,19 @@ SEED            <- 20261105
 STOVES          <- c("LPG", "LPG_PAYG", "EPC")
 STRATA          <- c("2025Q1Q2", "2025Q3Q4", "2026")
 N_MAIN          <- 1000L
-N_REPLACE       <- 300L
+REPLACEMENT_RATE <- 0.5
+N_REPLACE       <- as.integer(N_MAIN * REPLACEMENT_RATE)
 N_PILOT         <- 200L
-N_PILOT_REPLACE <- 60L
+N_PILOT_REPLACE <- as.integer(N_PILOT * REPLACEMENT_RATE)
+N_PILOT_EXTENSION <- 100L
+N_PILOT_EXTENSION_REPLACE <- as.integer(N_PILOT_EXTENSION * REPLACEMENT_RATE)
+N_EXISTING_REPLACE <- 300L
+N_EXISTING_PILOT <- 200L
+N_EXISTING_PILOT_REPLACE <- 60L
+SAMPLING_MODE   <- Sys.getenv("SAMPLING_MODE", "full")
+if (!(SAMPLING_MODE %in% c("full", "pilot_extension"))) {
+  stop("SAMPLING_MODE must be 'full' or 'pilot_extension'.")
+}
 STOVE_CODE      <- c(LPG = "1", LPG_PAYG = "2", EPC = "3")
 GROUP_WEIGHTS   <- c(
   "2025Q1Q2|LPG" = 3,
@@ -229,8 +241,44 @@ if (length(missing_groups) > 0) {
   stop("Frame is missing a required weighted group: ", paste(missing_groups, collapse = ", "))
 }
 
+GROUP_GRID <- expand_grid(stratum = STRATA, stove_type = STOVES) |>
+  mutate(stove_year = if_else(stratum == "2026", 2026L, 2025L),
+         stove_type_code = unname(STOVE_CODE[stove_type]),
+         relative_weight = coalesce(unname(GROUP_WEIGHTS[paste(stratum, stove_type, sep = "|")]), 0))
+
 
 # ---- 6. Main + replacement draw ----------------------------------------------
+
+if (SAMPLING_MODE == "pilot_extension") {
+  if (!file.exists(OUT_SAMPLE) || !file.exists(OUT_PILOT)) {
+    stop("Pilot extension requires existing main and pilot sample files.")
+  }
+
+  sample_df <- read_csv(OUT_SAMPLE, col_types = cols(.default = col_character()), show_col_types = FALSE)
+  existing_pilot_df <- read_csv(OUT_PILOT, col_types = cols(.default = col_character()), show_col_types = FALSE)
+
+  if (sum(sample_df$sample_status == "main") != N_MAIN ||
+      sum(sample_df$sample_status == "replacement") != N_EXISTING_REPLACE) {
+    stop("Existing main sample must contain ", N_MAIN, " main and ", N_EXISTING_REPLACE,
+         " replacement rows; refusing to alter the current pilot against a different live sample.")
+  }
+  if (sum(existing_pilot_df$sample_status == "pilot") != N_EXISTING_PILOT ||
+      sum(existing_pilot_df$sample_status == "pilot_replacement") != N_EXISTING_PILOT_REPLACE ||
+      nrow(existing_pilot_df) != N_EXISTING_PILOT + N_EXISTING_PILOT_REPLACE) {
+    stop("Existing pilot sample must contain ", N_EXISTING_PILOT, " pilot and ",
+         N_EXISTING_PILOT_REPLACE, " pilot_replacement rows; refusing to redraw or append twice.")
+  }
+  if (anyDuplicated(sample_df$householdid_key) || anyDuplicated(sample_df$phone_number) ||
+      anyDuplicated(existing_pilot_df$householdid_key) || anyDuplicated(existing_pilot_df$phone_number)) {
+    stop("Existing sample files contain duplicate household keys or phone numbers.")
+  }
+  if (nrow(inner_join(existing_pilot_df |> select(householdid_key),
+                      sample_df |> select(householdid_key), by = "householdid_key")) > 0) {
+    stop("Existing pilot sample overlaps the current main/replacement sample.")
+  }
+  message(sprintf("[3/5] preserving existing samples: %d main+replacement rows and %d pilot rows",
+                  nrow(sample_df), nrow(existing_pilot_df)))
+} else {
 
 main_targets <- build_group_targets(frame, N_MAIN)
 main_draw <- sample_grouped(frame, N_MAIN, main_targets)
@@ -282,11 +330,6 @@ stopifnot(
         count(replace_draw, stratum, stove_type) |> left_join(replace_targets, by = c("stratum", "stove_type")) |> pull(group_target_n))
 )
 
-GROUP_GRID <- expand_grid(stratum = STRATA, stove_type = STOVES) |>
-  mutate(stove_year = if_else(stratum == "2026", 2026L, 2025L),
-         stove_type_code = unname(STOVE_CODE[stove_type]),
-         relative_weight = coalesce(unname(GROUP_WEIGHTS[paste(stratum, stove_type, sep = "|")]), 0))
-
 summary_df <- GROUP_GRID |>
   left_join(sample_df |>
   count(stratum, stove_type, stove_type_code, stove_year, sample_status) |>
@@ -295,11 +338,73 @@ summary_df <- GROUP_GRID |>
   mutate(main = coalesce(main, 0L), replacement = coalesce(replacement, 0L)) |>
   mutate(seed = SEED, drawn_on = format(Sys.Date()))
 print(summary_df)
+}
 
 
 # ---- 7. Pilot draw (non-overlap) ---------------------------------------------
 
 pilot_pool <- anti_join(frame, sample_df |> select(householdid_key), by = "householdid_key")
+
+if (SAMPLING_MODE == "pilot_extension") {
+  extension_pool <- anti_join(pilot_pool, existing_pilot_df |> select(householdid_key), by = "householdid_key")
+  if (nrow(extension_pool) < N_PILOT_EXTENSION + N_PILOT_EXTENSION_REPLACE) {
+    stop("Pilot extension requested ", N_PILOT_EXTENSION + N_PILOT_EXTENSION_REPLACE,
+         " households but only ", nrow(extension_pool), " remain outside existing samples.")
+  }
+
+  set.seed(SEED + 2)
+  pilot_extension_targets <- build_group_targets(extension_pool, N_PILOT_EXTENSION)
+  pilot_extension_raw <- sample_grouped(extension_pool, N_PILOT_EXTENSION, pilot_extension_targets)
+  pilot_extension_df <- pilot_extension_raw |>
+    mutate(stove_type_code = unname(STOVE_CODE[stove_type]),
+           sample_status = "pilot",
+           replacement_order = NA_integer_,
+           design_weight = NA_real_) |>
+    select(householdid_key, household_id, stratum, stove_type, stove_type_code, stove_year,
+           sample_status, replacement_order,
+           provinceid_key, province_key, districtid_key, district, sectorid_key, sector,
+           cellid_key, cell, villageid_key, village,
+           product_name, product_company_supplier, date_of_purchase,
+           beneficiary_first_name, beneficiary_last_name, phone_number,
+              design_weight) |>
+            mutate(across(everything(), as.character))
+
+  pilot_extension_replace_pool <- anti_join(extension_pool, pilot_extension_df |> select(householdid_key),
+                                              by = "householdid_key")
+  pilot_extension_replace_targets <- build_group_targets(pilot_extension_replace_pool,
+                                                           N_PILOT_EXTENSION_REPLACE)
+  pilot_extension_replace_raw <- sample_grouped(pilot_extension_replace_pool,
+                                                 N_PILOT_EXTENSION_REPLACE,
+                                                 pilot_extension_replace_targets)
+  pilot_extension_replace_df <- pilot_extension_replace_raw |>
+    mutate(stove_type_code = unname(STOVE_CODE[stove_type]),
+           sample_status = "pilot_replacement",
+           replacement_order = NA_integer_,
+           design_weight = NA_real_) |>
+    select(householdid_key, household_id, stratum, stove_type, stove_type_code, stove_year,
+           sample_status, replacement_order,
+           provinceid_key, province_key, districtid_key, district, sectorid_key, sector,
+           cellid_key, cell, villageid_key, village,
+           product_name, product_company_supplier, date_of_purchase,
+           beneficiary_first_name, beneficiary_last_name, phone_number,
+              design_weight) |>
+            mutate(across(everything(), as.character))
+
+  pilot_df <- bind_rows(existing_pilot_df |> filter(sample_status == "pilot"), pilot_extension_df)
+  pilot_replace_df <- bind_rows(existing_pilot_df |> filter(sample_status == "pilot_replacement"),
+                                pilot_extension_replace_df)
+  pilot_seed <- SEED + 2
+  if (nrow(pilot_df) != N_EXISTING_PILOT + N_PILOT_EXTENSION ||
+      nrow(pilot_replace_df) != N_EXISTING_PILOT_REPLACE + N_PILOT_EXTENSION_REPLACE) {
+    stop("Pilot extension did not produce the requested 100 pilot and 50 replacement additions.")
+  }
+  if (anyDuplicated(c(sample_df$householdid_key, pilot_df$householdid_key,
+                      pilot_replace_df$householdid_key)) ||
+      anyDuplicated(c(sample_df$phone_number, pilot_df$phone_number,
+                      pilot_replace_df$phone_number))) {
+    stop("Pilot extension overlaps existing sample IDs or phone numbers.")
+  }
+} else {
 if (nrow(pilot_pool) < N_PILOT + N_PILOT_REPLACE) {
   stop("Pilot draw requested ", N_PILOT + N_PILOT_REPLACE,
        " but only ", nrow(pilot_pool),
@@ -361,16 +466,18 @@ stopifnot(!anyDuplicated(pilot_df$householdid_key),
          nrow(inner_join(pilot_replace_df |> select(householdid_key),
                          bind_rows(sample_df, pilot_df) |> select(householdid_key),
                          by = "householdid_key")) == 0)
+  pilot_seed <- SEED + 1
+}
 
 pilot_summary_df <- GROUP_GRID |>
   left_join(pilot_df |>
-  count(stratum, stove_type, stove_type_code, stove_year, name = "pilot_n") |>
-    left_join(pilot_replace_df |> count(stratum, stove_type, stove_type_code, stove_year, name = "pilot_replacement_n"),
-              by = c("stratum", "stove_type", "stove_type_code", "stove_year")),
-    by = c("stratum", "stove_type", "stove_type_code", "stove_year")) |>
+  count(stratum, stove_type, stove_type_code, name = "pilot_n") |>
+    left_join(pilot_replace_df |> count(stratum, stove_type, stove_type_code, name = "pilot_replacement_n"),
+              by = c("stratum", "stove_type", "stove_type_code")),
+    by = c("stratum", "stove_type", "stove_type_code")) |>
   mutate(pilot_n = coalesce(pilot_n, 0L),
          pilot_replacement_n = coalesce(pilot_replacement_n, 0L),
-         seed = SEED + 1,
+         seed = pilot_seed,
          drawn_on = format(Sys.Date())) |>
   arrange(stratum)
 print(pilot_summary_df)
@@ -400,7 +507,7 @@ strata_distribution_df <- GROUP_GRID |>
     pilot_share_pct = round(100 * pilot_n / sum(pilot_n), 2),
     pilot_replacement_share_pct = round(100 * pilot_replacement_n / sum(pilot_replacement_n), 2),
     seed_main_replace = SEED,
-    seed_pilot = SEED + 1,
+    seed_pilot = pilot_seed,
     drawn_on = format(Sys.Date())
   ) |>
   arrange(stratum)
@@ -409,17 +516,28 @@ strata_distribution_df <- GROUP_GRID |>
 # ---- 8. Export ----------------------------------------------------------------
 
 pilot_all_df <- bind_rows(pilot_df, pilot_replace_df)
-stopifnot(
-  nrow(summary_df) == length(STRATA) * length(STOVES),
-  nrow(pilot_summary_df) == length(STRATA) * length(STOVES),
-  nrow(strata_distribution_df) == length(STRATA) * length(STOVES),
-  sum(summary_df$main) == N_MAIN,
-  sum(summary_df$replacement) == N_REPLACE,
-  sum(pilot_summary_df$pilot_n) == N_PILOT,
-  sum(pilot_summary_df$pilot_replacement_n) == N_PILOT_REPLACE
-)
-output_data <- list(sample_df, summary_df, pilot_all_df, pilot_summary_df, strata_distribution_df)
-names(output_data) <- OUTPUT_NAMES
+if (SAMPLING_MODE == "pilot_extension") {
+  stopifnot(
+    nrow(pilot_summary_df) == length(STRATA) * length(STOVES),
+    nrow(strata_distribution_df) == length(STRATA) * length(STOVES),
+    sum(pilot_summary_df$pilot_n) == N_EXISTING_PILOT + N_PILOT_EXTENSION,
+    sum(pilot_summary_df$pilot_replacement_n) == N_EXISTING_PILOT_REPLACE + N_PILOT_EXTENSION_REPLACE
+  )
+  output_data <- list(pilot_all_df, pilot_summary_df, strata_distribution_df)
+  names(output_data) <- c(basename(OUT_PILOT), basename(OUT_PILOT_SUMMARY), basename(OUT_STRATA_DIST))
+} else {
+  stopifnot(
+    nrow(summary_df) == length(STRATA) * length(STOVES),
+    nrow(pilot_summary_df) == length(STRATA) * length(STOVES),
+    nrow(strata_distribution_df) == length(STRATA) * length(STOVES),
+    sum(summary_df$main) == N_MAIN,
+    sum(summary_df$replacement) == N_REPLACE,
+    sum(pilot_summary_df$pilot_n) == N_PILOT,
+    sum(pilot_summary_df$pilot_replacement_n) == N_PILOT_REPLACE
+  )
+  output_data <- list(sample_df, summary_df, pilot_all_df, pilot_summary_df, strata_distribution_df)
+  names(output_data) <- OUTPUT_NAMES
+}
 
 write_outputs <- function(directory) {
   dir.create(directory, recursive = TRUE, showWarnings = FALSE)
@@ -429,10 +547,16 @@ write_outputs <- function(directory) {
 write_outputs(DATA_ASCENT_PRELOAD)
 write_outputs(ONEDRIVE_PRELOAD_DIR)
 
-message(sprintf("[5/5] mirrored to Dropbox and OneDrive: %s, %s, %s, %s, %s (%.1fs)",
-                basename(OUT_SAMPLE), basename(OUT_SUMMARY),
-                basename(OUT_PILOT), basename(OUT_PILOT_SUMMARY),
-                basename(OUT_STRATA_DIST),
-                as.numeric(difftime(Sys.time(), t_start, units = "secs"))))
+if (SAMPLING_MODE == "pilot_extension") {
+  message(sprintf("[5/5] extended pilot to %d households (%d pilot, %d replacements); mirrored to Dropbox and OneDrive (%.1fs)",
+                  nrow(pilot_all_df), nrow(pilot_df), nrow(pilot_replace_df),
+                  as.numeric(difftime(Sys.time(), t_start, units = "secs"))))
+} else {
+  message(sprintf("[5/5] mirrored to Dropbox and OneDrive: %s, %s, %s, %s, %s (%.1fs)",
+                  basename(OUT_SAMPLE), basename(OUT_SUMMARY),
+                  basename(OUT_PILOT), basename(OUT_PILOT_SUMMARY),
+                  basename(OUT_STRATA_DIST),
+                  as.numeric(difftime(Sys.time(), t_start, units = "secs"))))
+}
 
 
