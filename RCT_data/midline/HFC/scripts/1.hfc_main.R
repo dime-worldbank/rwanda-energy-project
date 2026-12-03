@@ -142,7 +142,10 @@ MODE_CONFIG <- switch(
   ),
   
   live = list(
-    form_path = find_active_live_form(),
+    form_path = file.path(
+      SHARED_EAQIP,
+      "questionnaires/02-midline/REP_questionnaire_SurveyCTO_26102028.xlsx"
+    ),
     
     data_dir = file.path(
       SHARED_EAQIP,
@@ -150,13 +153,13 @@ MODE_CONFIG <- switch(
     ),
     
     output_dir = file.path(
-      SHARED_EAQIP,
+      DROPBOX_EAQIP,
       "datawork/HFC_midline/output"
     ),
     
     share_folder = "main_deidentified",
     
-    fieldwork_start = as.Date("2026-10-31"),   # live data collection start (Rwanda time); earlier submissions are pilot/test and dropped
+    fieldwork_start = as.Date("2026-10-31"),   # live submission-date cutoff (Rwanda time); earlier submissions are pilot/test and dropped
     
     # Read the current version directly from the active live form definition.
     expected_formdef = NA_real_

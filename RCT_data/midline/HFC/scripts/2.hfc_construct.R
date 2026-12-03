@@ -129,7 +129,7 @@ if (anyNA(hfc_constr[date_cols])) {
 n_before <- nrow(hfc_constr)
 
 hfc_constr <- hfc_constr |>
-  filter(startdate >= FIELDWORK_START, startdate < HFC_CUTOFF)
+  filter(submissiondate >= FIELDWORK_START, submissiondate < HFC_CUTOFF)
 
 message(sprintf(
   "Date filter: %d input rows; %d retained; %d excluded.",
@@ -139,7 +139,7 @@ message(sprintf(
 ))
 
 if (nrow(hfc_constr) == 0L) {
-  stop("No surveys remain after the fieldwork-start filter.")
+  stop("No surveys remain after the submission-date filter.")
 }
 
 # Special codes -> NA in continuous variables only (including repeat instances)
@@ -190,18 +190,17 @@ duration_data <- hfc_constr |>
 
 # ---- 6. Duplicates -----------------------------------------------------------
 
-# Same hh_id with more than one consented submission. name_differs: the head name typed at the
-# door differs between submissions (likely a wrong hh_id) vs. a true repeat interview.
+# Same hh_id with more than one submission, regardless of consent status.
+# The consent and consented columns keep mixed-consent duplicate households distinguishable.
 duplicates <- hfc_constr |>
-  filter(consented) |>
   mutate(n = n(), .by = hh_id) |>
-  filter(n > 1) |>
-  select(KEY, hh_id, n, enumerator, enumerator_key,
+  filter(!is.na(hh_id), n > 1) |>
+  select(KEY, hh_id, n, consent, consented, located, enumerator, enumerator_key,
          district_key, sector_key, cell_key, village_key, starttime, submissiondate, comment) |>
   arrange(hh_id, starttime)
 
 add_flags(duplicates, "2.hfc_construct: duplicate",
-          detail = "multiple consented submissions for hh_id")
+          detail = "multiple submissions for hh_id, regardless of consent")
 
 hfc_outputs$duration_data <- duration_data
 hfc_outputs$duplicates    <- duplicates

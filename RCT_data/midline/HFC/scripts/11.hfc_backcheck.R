@@ -32,7 +32,7 @@ source("PATHS.R")
 
 # ---- 2. Config / constants ---------------------------------------------------
 
-HFC_MODE <- "mop-up"                   # same as 1.hfc_main.R: "pilot", "live", or "mop-up"
+HFC_MODE <- "live"                     # same as 1.hfc_main.R: "pilot", "live", or "mop-up"
 stopifnot(HFC_MODE %in% c("pilot", "live", "mop-up"))
 
 FORM_ID <- "REP_readyboard_test"
@@ -168,11 +168,12 @@ if (file.exists(out_path)) {
     distinct(KEY, .keep_all = TRUE)
 }
 
-dashboard_path <- if (HFC_MODE == "mop-up") {
-  file.path(DROPBOX_MODE_DIR, "mop-up-output", "HFC_midline_dashboard.xlsx")
-} else {
-  file.path(output_dir, "HFC_midline_dashboard.xlsx")
-}
+dashboard_path <- switch(
+  HFC_MODE,
+  pilot = file.path(DROPBOX_MODE_DIR, "output", "HFC_midline_dashboard.xlsx"),
+  live = file.path(DROPBOX_MODE_DIR, "output", "HFC_midline_dashboard.xlsx"),
+  `mop-up` = file.path(DROPBOX_MODE_DIR, "mop-up-output", "HFC_midline_dashboard.xlsx")
+)
 if (!file.exists(dashboard_path)) stop("Run 1.hfc_main.R first (", dashboard_path, " not found).")
 dashboard_hard <- read_excel(dashboard_path, sheet = "hard_checks")
 dashboard_not_located <- read_excel(dashboard_path, sheet = "not_located")
@@ -212,7 +213,7 @@ baseline_gps <- imap(BASELINE_EXPORTS, \(p, round) {
 subs <- raw |>
   mutate(start = parse_export_datetime(starttime), survey_date = as_date(start),
          submission_date = as_date(parse_export_datetime(SubmissionDate), tz = TZ)) |>
-  filter(!is.na(survey_date), survey_date >= FIELDWORK_START) |>
+  filter(!is.na(submission_date), submission_date >= FIELDWORK_START) |>
   transmute(KEY, hh_id, enumerator, village, start, survey_date, submission_date,
             survey_min = round(as.numeric(survey_duration) / 60, 1),
             hh_head_name, comment,
