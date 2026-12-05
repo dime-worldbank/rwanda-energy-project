@@ -33,7 +33,6 @@ sample <- read_csv(
                    household_id    = col_character())
 )
 
-
 # ---- Date & HHID ------------------------------------------
 
 # Parse date and keep on & drop pilot data 
@@ -325,7 +324,7 @@ mopup_info <- rb_mopup_distinct_label |>
          mopup_finish = finish,
          nolocate_label_mopup, 
          hardcheck_label_mopup)
-  
+
 rb_mopup_coverage <- redeployment_list |>
   left_join(main_info, by = "hh_id") |>
   left_join(mopup_info,  by = "hh_id") |>

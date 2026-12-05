@@ -23,7 +23,7 @@
 if (Sys.getenv("USERNAME") == "wb636130"){
   DROPBOX <- file.path("C:/Users/wb636130/Dropbox/Rwanda Energy")
   GITHUB <- file.path("C:/Users/wb636130/OneDrive - WBG/Documents/Github/rwanda-energy-project")
-  ONEDRIVE <- file.path("C:/Users/wb636130/OneDrive - WBG/Rwanda_Energy_Project")
+  ONEDRIVE <- file.path("C:/Users/wb636130/OneDrive - WBG/Rwanda Energy Project")
   SHARED_EAQIP <- file.path("C:/Users/wb636130/OneDrive - WBG/Rwanda Energy Project/EAQIP_HFC_shared")
   SHARED_ASCENT_CC <- file.path("C:/Users/wb636130/OneDrive - WBG/Rwanda Energy Project/ASCENT_clean_cooking") 
 }
